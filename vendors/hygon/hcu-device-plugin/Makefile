@@ -1,6 +1,6 @@
 include ../../../scripts/component.mk
 
-UPSTREAM_COMMIT := 9e9870a277b7038ab924ded3df7c44289c846858
+UPSTREAM_COMMIT := 84f2254257be5caa42cfe3cb29a6be09125c7f23
 UPSTREAM_CHARTS := deployment/helm
 CHARTS := k8s-hcu-plugin k8s-hcu-plugin-hami k8s-hcu-plugin-mig
 CHART_VERSION := $(patsubst v%,%,$(VERSION))
@@ -21,7 +21,7 @@ CHECK_HAMI_RBAC := select(.kind == "ClusterRole") | .rules | \
 app:
 	bash ../../../scripts/import-image.sh \
 		"https://github.com/HYGON-AI/k8s-hcu-device-plugin/releases/download/$(VERSION)/hcu-device-plugin-$(VERSION).tar" \
-		d23b5c1507821fdc9b2fd5440bee8f5818d2584d545bc2f0ef5e44a7595019ef \
+		33c9b84b35625443ec0d196943682fb72ce9ade4c0bcc161f630dda0e06a8865 \
 		"$(OUT)/hcu-device-plugin" linux/amd64
 
 chart:
