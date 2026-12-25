@@ -1,6 +1,6 @@
 include ../../../scripts/component.mk
 
-UPSTREAM_COMMIT := 30cfbc1031957737731725ceddb663bc508d7c96
+UPSTREAM_COMMIT := 5805ba46b72c4fa1fb6c44589260447a40eda2f4
 UPSTREAM_CHART := deployment/helm/hcu-exporter
 CHART_ARTIFACT := hcu-exporter-charts
 CHART_VERSION := $(patsubst v%,%,$(VERSION))
@@ -21,7 +21,7 @@ CHECK_RENDER := select(.kind == "DaemonSet") | \
 app:
 	bash ../../../scripts/import-image.sh \
 		"https://github.com/HYGON-AI/hcu-exporter/releases/download/$(VERSION)/hcu-exporter-$(VERSION).tar" \
-		c0acb7520c040cfc1298bf6e1bcc7cca13064419592145ce025d786091cade26 \
+		6e90f926fa9fecab2f3194fd19cce10ecf8f9c898263c5f9af62aed476c095c1 \
 		"$(OUT)/hcu-exporter" linux/amd64
 
 chart:
