@@ -14,15 +14,15 @@ version = "v1.2.3"
 
 [artifacts.install]
 kind = "helm-chart"
-approved_version = "v1.2.3"
+publish = true
 
 [artifacts.main]
 kind = "app-image"
-approved_version = "v1.2.3"
+publish = true
 
 [artifacts.sidecar]
 kind = "app-image"
-approved_version = "v1.2.3"
+publish = true
 """
 
 
@@ -31,6 +31,7 @@ class ComponentTests(unittest.TestCase):
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(temporary)
         self.enterContext(patch.object(components, "ROOT", self.root))
+        self.sleep = self.enterContext(patch.object(components, "sleep"))
         self.directory = self.root / "vendors/vendor/component"
         self.directory.mkdir(parents=True)
         for filename in ("Makefile", "README.md", "LICENSE"):
@@ -94,6 +95,8 @@ class ComponentTests(unittest.TestCase):
                     "copy",
                     "--all",
                     "--preserve-digests",
+                    "--retry-times",
+                    "0",
                     "docker://example.com/image",
                     "docker://ghcr.io/dynamia-ai/vendor/main:v1.2.3",
                 ),
@@ -102,6 +105,8 @@ class ComponentTests(unittest.TestCase):
                     "copy",
                     "--all",
                     "--preserve-digests",
+                    "--retry-times",
+                    "0",
                     "docker://example.com/image",
                     "docker://ghcr.io/dynamia-ai/vendor/sidecar:v1.2.3",
                 ),
@@ -109,7 +114,9 @@ class ComponentTests(unittest.TestCase):
         )
 
     def test_publish_attaches_license_to_existing_image_digest(self):
-        self.config.write_text('version = "v1.2.3"\n[artifacts.main]\nkind = "app-image"\n')
+        self.config.write_text(
+            'version = "v1.2.3"\n[artifacts.main]\nkind = "app-image"\npublish = true\n'
+        )
         selected = components.component("vendor/component")
         directory = self.root / "output"
         image_dir = directory / "main"
@@ -154,29 +161,116 @@ class ComponentTests(unittest.TestCase):
         targets = [call.args[1] for call in command.call_args_list if call.args[0] == "make"]
         self.assertEqual(targets, ["app", "chart"])
 
-    def test_release_requires_current_approval_for_every_artifact(self):
+    def test_release_selects_only_publishable_artifacts(self):
+        self.config.write_text(MIXED.replace("publish = true\n", "", 2))
         tag = "refs/tags/release/vendor/component/v1.2.3"
-        self.assertEqual(len(components.release_component(tag).artifacts), 3)
+
+        for target in (tag, "vendor/component", f"{tag}-artifact-sidecar"):
+            selected = components.release_component(target)
+            self.assertEqual(selected.version, "v1.2.3")
+            self.assertEqual([artifact.name for artifact in selected.artifacts], ["sidecar"])
+
+        with self.assertRaisesRegex(ValueError, "not enabled for install"):
+            components.release_component("release/vendor/component/v1.2.3-artifact-install")
+        with self.assertRaisesRegex(ValueError, "not enabled for main"):
+            components.release_component("vendor/component", ("main",))
+        with self.assertRaisesRegex(ValueError, "unknown artifact missing"):
+            components.release_component("release/vendor/component/v1.2.3-artifact-missing")
+
         self.config.write_text(MIXED.replace('version = "v1.2.3"', 'version = "v1.2.4"', 1))
         with self.assertRaisesRegex(ValueError, "declares v1.2.4"):
             components.release_component(tag)
-        with self.assertRaisesRegex(ValueError, "pending for install, main, sidecar"):
-            components.release_component("release/vendor/component/v1.2.4")
 
-    def test_release_can_select_one_approved_artifact(self):
+        self.config.write_text(MIXED.replace("publish = true\n", ""))
+        with self.assertRaisesRegex(ValueError, "no artifacts enabled"):
+            components.release_component("vendor/component")
+
+    def test_pending_discovers_only_missing_publishable_artifacts(self):
         self.config.write_text(
-            MIXED.replace('approved_version = "v1.2.3"', 'approved_version = "v1.2.2"', 2)
+            MIXED.replace(
+                '[artifacts.main]\nkind = "app-image"\npublish = true',
+                '[artifacts.main]\nkind = "app-image"',
+            )
         )
-        tag = "release/vendor/component/v1.2.3"
-        selected = components.release_component(f"{tag}-artifact-sidecar")
-        self.assertEqual(selected.version, "v1.2.3")
-        self.assertEqual([artifact.name for artifact in selected.artifacts], ["sidecar"])
-        with self.assertRaisesRegex(ValueError, "pending for install, main"):
-            components.release_component(tag)
-        with self.assertRaisesRegex(ValueError, "pending for install"):
-            components.release_component(f"{tag}-artifact-install")
-        with self.assertRaisesRegex(ValueError, "unknown artifact missing"):
-            components.release_component(f"{tag}-artifact-missing")
+
+        def fake_manifest(source, *, allow_missing=False):
+            self.assertTrue(allow_missing)
+            if source.endswith("/charts/install:1.2.3"):
+                return b'{"layers":[]}'
+            if source.endswith("/sidecar:v1.2.3"):
+                return None
+            raise AssertionError(f"unexpected inspection of {source}")
+
+        with patch.object(components, "manifest", side_effect=fake_manifest):
+            self.assertEqual(
+                components.pending(),
+                [
+                    {
+                        "component": "vendor/component",
+                        "target": "vendor/component",
+                        "artifacts": ["sidecar"],
+                    }
+                ],
+            )
+
+    def test_publish_retries_each_artifact_without_repushing_completed_ones(self):
+        selected = components.release_component("vendor/component", ("install", "sidecar"))
+        directory = self.root / "outputs"
+        chart = directory / "install" / "install-1.2.3.tgz"
+        chart.parent.mkdir(parents=True)
+        chart.write_bytes(b"chart file")
+        chart_digest = components.digest(b"chart file")
+        image_bytes = b'{"schemaVersion":2}'
+        image_digest = components.digest(image_bytes)
+
+        pushed = set()
+        helm_attempts = 0
+
+        def fake_manifest(source, *, allow_missing=False):
+            if source == "docker://example.com/sidecar":
+                return image_bytes
+            if source.endswith("/charts/install:1.2.3"):
+                if "install" in pushed:
+                    return json.dumps(
+                        {"layers": [{"mediaType": components.CHART_LAYER, "digest": chart_digest}]}
+                    ).encode()
+                if allow_missing:
+                    return None
+                raise ValueError("manifest unknown")
+            if source.endswith("/sidecar:v1.2.3"):
+                if "sidecar" in pushed:
+                    return image_bytes
+                if allow_missing:
+                    return None
+                raise ValueError("manifest unknown")
+            raise AssertionError(f"unexpected source {source}")
+
+        def fake_run(*args, **_kwargs):
+            nonlocal helm_attempts
+            if args[0] == "helm":
+                helm_attempts += 1
+                if helm_attempts == 1:
+                    raise subprocess.CalledProcessError(1, args)
+                pushed.add("install")
+            elif args[0] == "skopeo":
+                pushed.add("sidecar")
+            return subprocess.CompletedProcess(args, 0, b"")
+
+        with (
+            patch.object(components, "image_source", return_value="docker://example.com/sidecar"),
+            patch.object(components, "manifest", side_effect=fake_manifest),
+            patch.object(components, "run", side_effect=fake_run) as command,
+            patch("builtins.print"),
+            patch("sys.stderr", new_callable=io.StringIO),
+        ):
+            records = components.publish(selected, directory)
+
+        self.assertEqual(len(records), 2)
+        self.assertIn(image_digest, records[1])
+        self.assertEqual(helm_attempts, 2)
+        self.sleep.assert_called_once_with(components.RETRY_WAIT_SECONDS)
+        skopeo_pushes = [c for c in command.call_args_list if c.args[0] == "skopeo"]
+        self.assertEqual(len(skopeo_pushes), 1)
 
     def test_chart_retry_ignores_tar_timestamps_and_order(self):
         paths = [self.root / "first.tgz", self.root / "second.tgz"]
@@ -195,12 +289,13 @@ class ComponentTests(unittest.TestCase):
         self.assertEqual(paths[0].read_bytes(), paths[1].read_bytes())
 
     def test_bad_release_tag_cannot_select_a_path(self):
-        with self.assertRaisesRegex(ValueError, "Expected release"):
+        with self.assertRaisesRegex(ValueError, "Expected <vendor>/<component> or release"):
             components.release_component("release/../component/v1.2.3")
 
 
 class PublicationTests(unittest.TestCase):
     def setUp(self):
+        self.sleep = self.enterContext(patch.object(components, "sleep"))
         self.image = b'{"schemaVersion": 2, "layers":[]}'
         self.image_digest = components.digest(self.image)
         self.image_publication = components.Publication(
@@ -220,14 +315,15 @@ class PublicationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unauthorized"):
                 components.manifest(source, allow_missing=True)
 
-    def test_reuse_only_identical_image(self):
+    def test_reuse_only_identical_image_without_retrying_mismatch(self):
         with patch.object(components, "manifest", return_value=self.image):
             self.assertEqual(self.image_publication.inspect(), self.image_digest)
         with (
             patch.object(components, "manifest", return_value=b"different content"),
-            self.assertRaisesRegex(ValueError, "existing content differs"),
+            self.assertRaisesRegex(components.ContentMismatchError, "existing content differs"),
         ):
-            self.image_publication.inspect()
+            components.publish_artifact(self.image_publication)
+        self.sleep.assert_not_called()
 
     def test_chart_reuse_compares_chart_layer_and_reports_manifest_digest(self):
         chart = b"chart file"

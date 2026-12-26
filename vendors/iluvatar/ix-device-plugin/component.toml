@@ -3,7 +3,7 @@ version = "v4.3.0"
 
 [artifacts.ix-device-plugin]
 kind = "helm-chart"
-approved_version = "v4.3.0"
+publish = true
 
 [artifacts.device-plugin]
 kind = "app-image"

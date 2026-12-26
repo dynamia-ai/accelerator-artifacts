@@ -23,6 +23,6 @@
   ],
   "prBodyNotes": [
     "Update the pinned upstream artifacts and their checksums.",
-    "Review the new artifacts and record version-specific redistribution approval before release."
+    "Merging to main automatically publishes artifacts with publish = true to GHCR."
   ]
 }

@@ -30,22 +30,22 @@ vendors/
       Makefile
 ```
 
-`component.toml` 声明组件版本和任意数量的命名产物。组件版本使用 `vX.Y.Z`，仅含运行镜像的组件也可使用四段版本号。每个产物指定 `kind`，可用 `approved_version` 指定当前允许发布的版本。`helm-chart` 对应 Helm OCI Chart，`app-image` 对应运行镜像，两种类型可以出现在同一个清单中。Chart 仅引用的外部镜像由集群直接拉取，从组件 README 查找其来源和安装条件。
+`component.toml` 声明组件版本和任意数量的命名产物。组件版本使用 `vX.Y.Z`，仅含运行镜像的组件也可使用四段版本号。每个产物指定 `kind`，可用 `publish = true` 标记允许发布到 GHCR 的产物。`helm-chart` 对应 Helm OCI Chart，`app-image` 对应运行镜像，两种类型可以出现在同一个清单中。Chart 仅引用的外部镜像由集群直接拉取，从组件 README 查找其来源和安装条件。
 
 ```toml
 version = "v1.2.3"
 
 [artifacts.device-plugin]
 kind = "helm-chart"
-approved_version = "v1.2.3"
+publish = true
 
 [artifacts.plugin]
 kind = "app-image"
-approved_version = "v1.2.3"
+publish = true
 
 [artifacts.init]
 kind = "app-image"
-approved_version = "v1.2.3"
+publish = true
 ```
 
 组件 README 记录官方获取和安装方式，以及厂商明确列出的分发限制或随包要求。上游提供 `LICENSE` 文件时保留原文。组件发现和构建只依赖清单、Makefile 和 README。
@@ -63,7 +63,7 @@ approved_version = "v1.2.3"
 
 ## 发布约定
 
-从已合入 `main` 的提交创建 `release/<vendor>/<component>/<version>` tag。组件版本 tag 发布全部产物。只发布一个产物时，在版本后加 `-artifact-<产物名>`。所选产物的 `approved_version` 必须与组件版本一致。同一组件的发布串行，不同组件可并行。在 `main` 手动重试时输入原发布 tag，仍使用该 tag 的配方。
+合入 `main` 后，发布工作流自动检测所有标记 `publish = true` 且目标版本尚未存在于 GHCR 的产物，按组件并发矩阵构建并发布；也可从已合入 `main` 的提交推送 `release/<vendor>/<component>/<version>`（或加 `-artifact-<产物名>` 只发布单个产物）tag，或在 `main` 手动指定组件名或发布 tag 运行。同一组件的发布串行，不同组件可并行。
 
 | 产物 | GHCR 引用 |
 | --- | --- |
@@ -72,7 +72,7 @@ approved_version = "v1.2.3"
 
 路径末段使用 `component.toml` 中的产物名。单产物组件使用组件名作为产物名。公开 CI 和发布流程检查不同组件是否声明了相同的 GHCR 包路径。
 
-发布前准备全部产物，将 Chart 归档的成员顺序和时间戳规范化，再检查目标版本。已经存在且内容一致的产物可复用。内容不同或查询出错时中止。Skopeo 按 digest 保真复制镜像，Helm 推送 Chart，应用镜像输出中有 `LICENSE` 时，用 ORAS 将协议副本作为 OCI 附件关联到已发布的镜像 digest。Actions 摘要记录各产物的引用、OCI digest 和协议附件引用。已发布的产物在后续步骤失败时可通过同一 tag 重试。仅原仓库受保护的发布 job 有 GHCR 写权限，PR 检查只准备本地产物。 [Helm OCI 规范](https://helm.sh/docs/topics/registries/) · [Skopeo 复制选项](https://github.com/containers/skopeo/blob/main/docs/skopeo-copy.1.md)
+发布任务先一次性准备所选产物，将 Chart 归档的成员顺序和时间戳规范化，再登录 GHCR 检查并推送目标版本。已经存在且内容一致的产物直接复用；内容不同时立即中止，不予重试。Skopeo 按 digest 保真复制镜像，Helm 推送 Chart，应用镜像输出中有 `LICENSE` 时，用 ORAS 将协议副本作为 OCI 附件关联到已发布的镜像 digest。每个产物的推送与附件关联独立自动重试，外层推送步骤同样带自动重试，无需重新构建产物。Actions 摘要在全部产物成功后记录引用、OCI digest 和协议附件引用。仅原仓库 `main` 与发布 tag 上的发布任务有 GHCR 写权限，PR 检查只准备本地产物。 [Helm OCI 规范](https://helm.sh/docs/topics/registries/) · [Skopeo 复制选项](https://github.com/containers/skopeo/blob/main/docs/skopeo-copy.1.md)
 
 ## 首版分发与厂商接入计划
 
