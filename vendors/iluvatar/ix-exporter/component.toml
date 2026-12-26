@@ -3,7 +3,7 @@ version = "v4.3.0"
 
 [artifacts.ix-exporter]
 kind = "helm-chart"
-approved_version = "v4.3.0"
+publish = true
 
 [artifacts.exporter]
 kind = "app-image"

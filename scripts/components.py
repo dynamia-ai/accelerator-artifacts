@@ -7,9 +7,12 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import tomllib
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -22,13 +25,21 @@ RELEASE = re.compile(
     rf"release/(?P<component>{SLUG}/{SLUG})/(?P<version>{VERSION})(?:-artifact-(?P<artifact>{SLUG}))?"
 )
 CHART_LAYER = "application/vnd.cncf.helm.chart.content.v1.tar+gzip"
+RETRY_ATTEMPTS = 4
+RETRY_WAIT_SECONDS = 5.0
+
+sleep = time.sleep
+
+
+class ContentMismatchError(ValueError):
+    """Raised when an immutable target tag already exists with different content."""
 
 
 @dataclass(frozen=True)
 class Artifact:
     name: str
     kind: str
-    approved_version: str | None
+    publish: bool = False
 
 
 @dataclass(frozen=True)
@@ -44,6 +55,14 @@ def package_repository(selected: Component, artifact: Artifact) -> str:
     if artifact.kind == "helm-chart":
         return f"{REGISTRY}/{vendor}/charts/{artifact.name}"
     return f"{REGISTRY}/{vendor}/{artifact.name}"
+
+
+def artifact_version(selected: Component, artifact: Artifact) -> str:
+    return selected.version[1:] if artifact.kind == "helm-chart" else selected.version
+
+
+def artifact_reference(selected: Component, artifact: Artifact) -> str:
+    return f"{package_repository(selected, artifact)}:{artifact_version(selected, artifact)}"
 
 
 def component(name: str) -> Component:
@@ -72,20 +91,18 @@ def component(name: str) -> Component:
         if not re.fullmatch(SLUG, artifact) or not isinstance(fields, dict):
             raise ValueError(f"{name}: invalid artifact {artifact}")
         kind = fields.get("kind")
-        approved_version = fields.get("approved_version")
-        if kind not in ("app-image", "helm-chart") or set(fields) - {"kind", "approved_version"}:
-            raise ValueError(f"{name}/{artifact}: expected kind and optional approved_version")
-        if approved_version is not None and (
-            not isinstance(approved_version, str) or not re.fullmatch(VERSION, approved_version)
-        ):
-            raise ValueError(f"{name}/{artifact}: invalid approved_version")
+        publish = fields.get("publish", False)
+        if kind not in ("app-image", "helm-chart") or set(fields) - {"kind", "publish"}:
+            raise ValueError(f"{name}/{artifact}: expected kind and optional publish")
+        if publish is not True and publish is not False:
+            raise ValueError(f"{name}/{artifact}: publish must be a boolean")
         if kind == "helm-chart" and version.count(".") != 2:
             raise ValueError(f"{name}/{artifact}: a chart requires a three-part version")
-        result.append(Artifact(artifact, kind, approved_version))
+        result.append(Artifact(artifact, kind, publish))
     return Component(name, directory, version, tuple(result))
 
 
-def inventory():
+def inventory() -> list[Component]:
     vendors = ROOT / "vendors"
     paths = {
         path.parent
@@ -105,32 +122,75 @@ def inventory():
     return components
 
 
-def release_component(tag: str) -> Component:
-    match = RELEASE.fullmatch(tag.removeprefix("refs/tags/"))
+def select_artifacts(
+    selected: Component, names: Sequence[str], *, all_artifacts: tuple[Artifact, ...]
+) -> Component:
+    by_name = {artifact.name: artifact for artifact in all_artifacts}
+    allowed = {artifact.name for artifact in selected.artifacts}
+    chosen = []
+    seen = set()
+    for name in names:
+        if name in seen:
+            continue
+        seen.add(name)
+        artifact = by_name.get(name)
+        if artifact is None:
+            raise ValueError(f"{selected.name}: unknown artifact {name}")
+        if not artifact.publish:
+            raise ValueError(f"{selected.name}: public redistribution not enabled for {name}")
+        if name not in allowed:
+            raise ValueError(
+                f"{selected.name}: artifact {name} is not part of the requested target"
+            )
+        chosen.append(artifact)
+    return replace(selected, artifacts=tuple(chosen))
+
+
+def release_component(target: str, artifacts: Sequence[str] = ()) -> Component:
+    normalized = target.removeprefix("refs/tags/")
+    if re.fullmatch(rf"{SLUG}/{SLUG}", normalized):
+        selected = next((item for item in inventory() if item.name == normalized), None)
+        if selected is None:
+            raise ValueError(f"{target}: unknown component {normalized}")
+        all_artifacts = selected.artifacts
+        publishable = tuple(artifact for artifact in all_artifacts if artifact.publish)
+        if not publishable:
+            raise ValueError(f"{selected.name}: no artifacts enabled for publication")
+        selected = replace(selected, artifacts=publishable)
+        if artifacts:
+            selected = select_artifacts(selected, artifacts, all_artifacts=all_artifacts)
+        return selected
+
+    match = RELEASE.fullmatch(normalized)
     if not match:
-        raise ValueError("Expected release/<vendor>/<component>/<version>[-artifact-<name>]")
+        raise ValueError(
+            "Expected <vendor>/<component> or release/<vendor>/<component>/<version>[-artifact-<name>]"
+        )
     name = match["component"]
     selected = next((item for item in inventory() if item.name == name), None)
     if selected is None:
-        raise ValueError(f"{tag}: unknown component {name}")
+        raise ValueError(f"{target}: unknown component {name}")
     if selected.version != match["version"]:
-        raise ValueError(f"{tag}: the component declares {selected.version}")
+        raise ValueError(f"{target}: the component declares {selected.version}")
+    all_artifacts = selected.artifacts
 
     if artifact_name := match["artifact"]:
-        artifacts = tuple(
-            artifact for artifact in selected.artifacts if artifact.name == artifact_name
-        )
-        if not artifacts:
+        chosen = tuple(artifact for artifact in all_artifacts if artifact.name == artifact_name)
+        if not chosen:
             raise ValueError(f"{name}: unknown artifact {artifact_name}")
-        selected = replace(selected, artifacts=artifacts)
+        if not chosen[0].publish:
+            raise ValueError(
+                f"{selected.name}: public redistribution not enabled for {artifact_name}"
+            )
+        selected = replace(selected, artifacts=chosen)
+    else:
+        publishable = tuple(artifact for artifact in all_artifacts if artifact.publish)
+        if not publishable:
+            raise ValueError(f"{selected.name}: no artifacts enabled for publication")
+        selected = replace(selected, artifacts=publishable)
 
-    pending = [
-        artifact.name
-        for artifact in selected.artifacts
-        if artifact.approved_version != selected.version
-    ]
-    if pending:
-        raise ValueError(f"{selected.name}: public redistribution pending for {', '.join(pending)}")
+    if artifacts:
+        selected = select_artifacts(selected, artifacts, all_artifacts=all_artifacts)
     return selected
 
 
@@ -143,6 +203,29 @@ def output(selected: Component, artifact: Artifact, directory: Path) -> Path:
 
 def run(*args: str, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
+
+
+def retry[T](
+    operation: Callable[[], T],
+    *,
+    attempts: int = RETRY_ATTEMPTS,
+    wait_seconds: float = RETRY_WAIT_SECONDS,
+) -> T:
+    for attempt in range(1, attempts + 1):
+        try:
+            return operation()
+        except ContentMismatchError:
+            raise
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            if attempt >= attempts:
+                raise
+            print(
+                f"Attempt {attempt}/{attempts} failed ({error}); retrying in {wait_seconds:g}s...",
+                file=sys.stderr,
+                flush=True,
+            )
+            sleep(wait_seconds)
+    raise AssertionError("retry attempts must be positive")
 
 
 def image_source(path: Path) -> str:
@@ -159,8 +242,8 @@ def normalize_chart(path: Path) -> None:
     normalized = path.with_suffix(".tmp")
     with (
         tarfile.open(path, "r:gz") as source,
-        normalized.open("wb") as output,
-        gzip.GzipFile(filename="", fileobj=output, mode="wb", mtime=0) as compressed,
+        normalized.open("wb") as output_file,
+        gzip.GzipFile(filename="", fileobj=output_file, mode="wb", mtime=0) as compressed,
         tarfile.open(fileobj=compressed, mode="w") as target,
     ):
         for member in sorted(source.getmembers(), key=lambda item: item.name):
@@ -209,6 +292,30 @@ def manifest(source: str, *, allow_missing: bool = False) -> bytes | None:
     raise ValueError(f"{source}: {error}")
 
 
+def is_published(selected: Component, artifact: Artifact) -> bool:
+    source = f"docker://{artifact_reference(selected, artifact)}"
+    return retry(lambda: manifest(source, allow_missing=True)) is not None
+
+
+def pending() -> list[dict[str, object]]:
+    targets = []
+    for selected in inventory():
+        missing = [
+            artifact.name
+            for artifact in selected.artifacts
+            if artifact.publish and not is_published(selected, artifact)
+        ]
+        if missing:
+            targets.append(
+                {
+                    "component": selected.name,
+                    "target": selected.name,
+                    "artifacts": missing,
+                }
+            )
+    return targets
+
+
 @dataclass(frozen=True)
 class Publication:
     repository: str
@@ -233,7 +340,7 @@ class Publication:
         else:
             identical = digest(raw) == self.content_digest
         if not identical:
-            raise ValueError(
+            raise ContentMismatchError(
                 f"{self.reference}: existing content differs from the prepared artifact"
             )
         return digest(raw)
@@ -245,6 +352,8 @@ class Publication:
                 "copy",
                 "--all",
                 "--preserve-digests",
+                "--retry-times",
+                "0",
                 self.source,
                 f"docker://{self.reference}",
             )
@@ -272,6 +381,24 @@ def attach_license(reference: str, license_file: Path) -> str:
         capture_output=True,
     )
     return json.loads(result.stdout)["digest"]
+
+
+def publish_artifact(item: Publication) -> str:
+    def attempt() -> str:
+        published_digest = item.inspect(allow_missing=True)
+        if published_digest is None:
+            item.push()
+            published_digest = item.inspect()
+        reference = f"{item.repository}@{published_digest}"
+        if item.kind == "helm-chart":
+            reference = f"oci://{reference}"
+        record = f"`{item.reference}` → `{reference}`"
+        if item.license_file is not None:
+            license_digest = attach_license(reference, item.license_file)
+            record += f" · LICENSE: `{item.repository}@{license_digest}`"
+        return record
+
+    return retry(attempt)
 
 
 def publish(selected: Component, directory: Path) -> list[str]:
@@ -304,32 +431,37 @@ def publish(selected: Component, directory: Path) -> list[str]:
                 )
             )
 
-    existing = [item.inspect(allow_missing=True) for item in publications]
     records = []
-    for item, published_digest in zip(publications, existing, strict=True):
-        if published_digest is None:
-            item.push()
-            published_digest = item.inspect()
-        reference = f"{item.repository}@{published_digest}"
-        if item.kind == "helm-chart":
-            reference = f"oci://{reference}"
-        record = f"`{item.reference}` → `{reference}`"
-        if item.license_file is not None:
-            license_digest = attach_license(reference, item.license_file)
-            record += f" · LICENSE: `{item.repository}@{license_digest}`"
+    for item in publications:
+        record = publish_artifact(item)
         print(record, flush=True)
         records.append(record)
     return records
+
+
+def parse_artifact_names(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    return tuple(item for item in (part.strip() for part in raw.split(",")) if item)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("matrix")
+    commands.add_parser("pending")
+    target = commands.add_parser("target")
+    target.add_argument("target")
     check = commands.add_parser("build")
     check.add_argument("component")
+    prepare = commands.add_parser("prepare")
+    prepare.add_argument("target")
+    prepare.add_argument("--artifacts")
+    prepare.add_argument("--output", type=Path, required=True)
     release = commands.add_parser("publish")
-    release.add_argument("tag")
+    release.add_argument("target")
+    release.add_argument("--artifacts")
+    release.add_argument("--build-dir", type=Path)
     release.add_argument("--summary", type=Path)
     args = parser.parse_args()
 
@@ -337,17 +469,41 @@ def main() -> None:
         if args.command == "matrix":
             print(json.dumps([item.name for item in inventory()]))
             return
-        selected = (
-            component(args.component) if args.command == "build" else release_component(args.tag)
-        )
-        with tempfile.TemporaryDirectory(prefix="accelerator-artifacts-") as temporary:
-            directory = Path(temporary)
-            build(selected, directory)
-            if args.command == "publish":
+        if args.command == "pending":
+            print(json.dumps(pending()))
+            return
+        if args.command == "target":
+            selected = release_component(args.target)
+            print(
+                json.dumps(
+                    {
+                        "component": selected.name,
+                        "target": args.target.removeprefix("refs/tags/"),
+                        "artifacts": [artifact.name for artifact in selected.artifacts],
+                    }
+                )
+            )
+            return
+        if args.command == "build":
+            with tempfile.TemporaryDirectory(prefix="accelerator-artifacts-") as temporary:
+                build(component(args.component), Path(temporary))
+            return
+
+        selected = release_component(args.target, parse_artifact_names(args.artifacts))
+        if args.command == "prepare":
+            build(selected, args.output)
+            return
+
+        if args.build_dir is not None:
+            records = publish(selected, args.build_dir)
+        else:
+            with tempfile.TemporaryDirectory(prefix="accelerator-artifacts-") as temporary:
+                directory = Path(temporary)
+                build(selected, directory)
                 records = publish(selected, directory)
-                if args.summary:
-                    with args.summary.open("a") as summary:
-                        summary.write("\n".join(f"- {record}" for record in records) + "\n")
+        if args.summary:
+            with args.summary.open("a") as summary:
+                summary.write("\n".join(f"- {record}" for record in records) + "\n")
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 

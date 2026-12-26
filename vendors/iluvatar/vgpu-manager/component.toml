@@ -2,7 +2,7 @@ version = "v3.0.10"
 
 [artifacts.iluvatar-vgpu-manager]
 kind = "helm-chart"
-approved_version = "v3.0.10"
+publish = true
 
 [artifacts.gpu-manager]
 kind = "app-image"
